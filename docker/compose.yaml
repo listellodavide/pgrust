@@ -1,0 +1,61 @@
+# Side-by-side test rig: pgrust (Debian trixie build) vs. official PostgreSQL 18 (Debian trixie), arm64.
+#
+#   docker compose -f docker/compose.yaml up -d --build
+#   psql "postgresql://postgres:postgres@localhost:5433/postgres" -c 'select version()'   # pgrust
+#   psql "postgresql://postgres:postgres@localhost:5434/postgres" -c 'select version()'   # postgres 18
+#   docker compose -f docker/compose.yaml down        # add -v to drop data volumes
+#
+# Local test credentials only. Both bind to 127.0.0.1, not to the LAN.
+name: pgrust-vs-postgres
+
+services:
+  pgrust:
+    build:
+      context: ..
+      dockerfile: docker/pgrust/Dockerfile
+      args:
+        CARGO_PROFILE: ${PGRUST_CARGO_PROFILE:-release}
+        PGRUST_BUILD_ID: ${PGRUST_BUILD_ID:-}
+    image: pgrust:debian-local
+    platform: linux/arm64
+    container_name: pgrust
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5433:5432"
+    ulimits:
+      stack: 67092480   # 65520 KiB, per README
+    shm_size: 1g
+    volumes:
+      - pgrust-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  postgres18:
+    # postgres:18 (Debian trixie), linux/arm64 manifest pinned by digest.
+    image: postgres:18@sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a
+    platform: linux/arm64
+    container_name: postgres18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5434:5432"
+    shm_size: 1g
+    volumes:
+      - postgres18-debian-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  pgrust-data:
+  postgres18-debian-data:

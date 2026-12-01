@@ -1,0 +1,11 @@
+# Keep the build context small: cargo output and VCS history never go in.
+target
+**/target
+**/target-*
+.git
+mutants.out*
+**/__pycache__
+*.profraw
+# C reference tree is only read by tests and fuzz rigs, not by the server build.
+crates/postgres-*-reference
+docker/compose.yaml
