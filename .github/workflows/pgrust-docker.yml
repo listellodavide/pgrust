@@ -1,0 +1,115 @@
+# Build and publish the pgrust Debian-slim image (docker/pgrust/Dockerfile) for
+# linux/amd64 and linux/arm64 to GHCR, via docker/build-pgrust-docker.sh.
+#
+# One job per arch on a native runner (a Rust release build under QEMU is many
+# times slower), then a fan-in job stitches both into multi-arch tags.
+#
+# Runners (repository variables, optional):
+#   PGRUST_RUNNER_AMD64  default ubuntu-26.04       (x86_64)
+#   PGRUST_RUNNER_ARM64  default ubuntu-24.04-arm   (native arm64, free for public repos)
+#   Setting PGRUST_RUNNER_ARM64 to an x86_64 runner (e.g. ubuntu-26.04) builds
+#   arm64 under QEMU instead: it works, but expect a much longer job.
+#
+# Tags pushed to ghcr.io/<owner>/pgrust:
+#   sha-<short>            every run
+#   latest                 pushes to main
+#   <git tag>              pushes of tags v*
+name: pgrust docker image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: cargo profile (release | dist | fast-profile)
+        default: release
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: pgrust-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROFILE: ${{ inputs.profile || 'release' }}
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ${{ vars.PGRUST_RUNNER_AMD64 || 'ubuntu-26.04' }}
+          - arch: arm64
+            runner: ${{ vars.PGRUST_RUNNER_ARM64 || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Hosted runners ship ~14 GB free; the cargo build cache alone needs ~10 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af >/dev/null || true
+          df -h /
+
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pgrust" >> "$GITHUB_ENV"
+
+      # Only used when this runner's arch differs from matrix.arch.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.arch }}
+        run: |
+          docker/build-pgrust-docker.sh \
+            --platforms "${{ matrix.arch }}" \
+            --image "$IMAGE" \
+            --tag "sha-${GITHUB_SHA::7}-${{ matrix.arch }}" \
+            --profile "$PROFILE" \
+            --cache-ref "$IMAGE:buildcache-${{ matrix.arch }}" \
+            --push
+
+  merge:
+    name: multi-arch tags
+    needs: build
+    runs-on: ${{ vars.PGRUST_RUNNER_AMD64 || 'ubuntu-26.04' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pgrust"
+          sha="sha-${GITHUB_SHA::7}"
+          tags=(--tag "$sha")
+          [ "$GITHUB_REF" = refs/heads/main ] && tags+=(--tag latest)
+          [ "$GITHUB_REF_TYPE" = tag ] && tags+=(--tag "$GITHUB_REF_NAME")
+          docker/build-pgrust-docker.sh --image "$IMAGE" "${tags[@]}" \
+            --merge "$IMAGE:$sha-amd64 $IMAGE:$sha-arm64"
